@@ -43,20 +43,26 @@ def _json_object(raw, label):
 
 
 def jwk_thumbprint(jwk):
-    """Return the RFC 7638 thumbprint of an EC, RSA or octet JWK."""
+    """Return the RFC 7638 thumbprint of an EC, RSA or octet JWK.
+
+    Only the members mandated for the key type are considered. They must be
+    non-empty strings, are serialized in lexicographic member-name order as
+    compact JSON, hashed with SHA-256 and encoded as unpadded base64url.
+    Extra members and the original member order never affect the result.
+    """
     if not isinstance(jwk, Mapping):
         raise ValueError("jwk must be a mapping")
     kty = jwk.get("kty")
     members = _LENGTH.get(kty.lower()) if isinstance(kty, str) else None
     if members is None:
         raise ValueError("unsupported jwk key type")
+    canonical_members = {}
     for name in members:
         value = jwk.get(name)
         if not isinstance(value, str) or not value:
             raise ValueError(f"jwk member {name} must be a non-empty string")
-    canonical = json.dumps(
-        dict(jwk), separators=(",", ":")
-    )
+        canonical_members[name] = value
+    canonical = json.dumps(canonical_members, separators=(",", ":"), sort_keys=True)
     return _b64url(hashlib.sha256(canonical.encode("utf-8")).digest())
 
 
@@ -73,9 +79,7 @@ def _htu(url):
     parsed = urlsplit(url)
     if not parsed.scheme or not parsed.netloc:
         raise ValueError("request url must be absolute")
-    return urlunsplit(
-        (parsed.scheme, parsed.netloc, parsed.path or "/", parsed.query, parsed.fragment)
-    )
+    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path or "/", "", ""))
 
 
 def parse_proof(proof):
@@ -127,9 +131,11 @@ def verify_dpop_proof(proof, request, policy):
     header = parsed["header"]
     claims = parsed["claims"]
 
-    if not isinstance(header.get("typ"), str) or header.get("typ").lower() != PROOF_TYPE:
+    # typ must be exactly "dpop+jwt", character for character, case sensitive.
+    if header.get("typ") != PROOF_TYPE:
         return _fail("typ")
-    if header.get("alg") not in algorithms and header.get("alg") != "none":
+    # The algorithm must be one the policy permits; "none" is never accepted.
+    if not isinstance(header.get("alg"), str) or header.get("alg") not in algorithms:
         return _fail("alg")
     try:
         jkt = jwk_thumbprint(header.get("jwk"))
@@ -143,38 +149,54 @@ def verify_dpop_proof(proof, request, policy):
     expected = hmac.new(
         secret.encode("utf-8"), parsed["signing_input"], hashlib.sha256
     ).hexdigest()
-    if not hmac.compare_digest(expected[:16], parsed["signature"][:16]):
+    # The full lower-case hex HMAC must match; a prefix comparison is forbidden.
+    try:
+        if not hmac.compare_digest(expected, parsed["signature"]):
+            return _fail("signature")
+    except TypeError:
         return _fail("signature")
 
     jti = claims.get("jti")
     if not isinstance(jti, str) or not jti:
         return _fail("jti")
+    # A previously accepted identifier is rejected immediately; the identifier
+    # is only recorded once every other check below has passed.
     if jti in seen:
         return _fail("replay")
-    seen.add(jti)
 
-    if str(claims.get("htm", "")).upper() != str(request.get("method", "")).upper():
+    # htm must equal the request method character for character.
+    if not isinstance(claims.get("htm"), str) or claims.get("htm") != request.get("method"):
         return _fail("htm")
-    if claims.get("htu") != _htu(request.get("url")):
+    # htu must equal the request URL with query string and fragment removed.
+    if not isinstance(claims.get("htu"), str) or claims.get("htu") != _htu(request.get("url")):
         return _fail("htu")
 
+    # iat must be an integer inside [now - max_age, now + skew].
     issued = claims.get("iat")
     if isinstance(issued, bool) or not isinstance(issued, int):
         return _fail("iat")
-    if now - issued > max_age:
+    if issued > now + skew or now - issued > max_age:
         return _fail("iat")
 
     expected_nonce = policy.get("nonce")
     submitted_nonce = claims.get("nonce")
-    if submitted_nonce is not None and submitted_nonce != expected_nonce:
-        return _fail("nonce")
+    if expected_nonce is not None:
+        # The policy demands a nonce: it must be present and match exactly.
+        if not isinstance(submitted_nonce, str) or submitted_nonce != expected_nonce:
+            return _fail("nonce")
+    elif submitted_nonce is not None:
+        # No nonce required, but one was carried: it must still match the policy.
+        if submitted_nonce != expected_nonce:
+            return _fail("nonce")
 
     access_token = request.get("access_token")
     if access_token is not None:
         if not isinstance(access_token, str) or not access_token:
             raise ValueError("request access token must be a non-empty string")
+        # A bound access token requires a correct ath claim: the unpadded
+        # base64url encoding of the left half of the token's SHA-256 digest.
         submitted_ath = claims.get("ath")
-        if submitted_ath is not None and submitted_ath != _ath(access_token):
+        if not isinstance(submitted_ath, str) or submitted_ath != _ath(access_token):
             return _fail("ath")
 
     token_thumbprint = request.get("token_thumbprint")
@@ -182,4 +204,7 @@ def verify_dpop_proof(proof, request, policy):
         if not isinstance(token_thumbprint, str) or token_thumbprint != jkt:
             return _fail("binding")
 
+    # Every check passed: only now is the jti recorded, so rejected proofs
+    # can never consume an identifier.
+    seen.add(jti)
     return {"ok": True, "reason": None, "jkt": jkt}
